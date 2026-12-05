@@ -97,7 +97,8 @@ struct lora_t {
     lora_config_t       cfg;
     spi_device_handle_t spi;
     SemaphoreHandle_t   lock;
-    SemaphoreHandle_t   irq_sem;
+    SemaphoreHandle_t   irq_sem;     /* synchronous IRQ waiter */
+    SemaphoreHandle_t   rx_irq_sem;  /* independent continuous RX wake */
     SemaphoreHandle_t   rx_exit_sem;
     TaskHandle_t        rx_task;
     lora_rx_cb_t        rx_cb;
@@ -198,8 +199,10 @@ static void IRAM_ATTR dio0_isr(void *arg)
 {
     lora_t *r = (lora_t *)arg;
     BaseType_t woke = pdFALSE;
+    BaseType_t rx_woke = pdFALSE;
     xSemaphoreGiveFromISR(r->irq_sem, &woke);
-    portYIELD_FROM_ISR(woke);
+    xSemaphoreGiveFromISR(r->rx_irq_sem, &rx_woke);
+    portYIELD_FROM_ISR(woke || rx_woke);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -850,7 +853,7 @@ static void rx_task(void *arg)
     lora_packet_t pkt;
 
     while (!r->rx_stop) {
-        if (r->cfg.pin_dio0 >= 0) xSemaphoreTake(r->irq_sem, ticks_5ms() * 4);
+        if (r->cfg.pin_dio0 >= 0) xSemaphoreTake(r->rx_irq_sem, ticks_5ms() * 4);
         else                      vTaskDelay(1);
 
         bool got = false;
@@ -905,7 +908,7 @@ esp_err_t lora_stop_receive(lora_t *r)
     if (!r->rx_active) return ESP_OK;
 
     r->rx_stop = true;
-    xSemaphoreGive(r->irq_sem);
+    xSemaphoreGive(r->rx_irq_sem);
     if (xTaskGetCurrentTaskHandle() == r->rx_task) {
         return ESP_OK;                           /* dipanggil dari callback: berhenti setelah callback selesai */
     }
@@ -1074,6 +1077,7 @@ static void destroy(lora_t *r)
     if (r->spi_bus_owned) spi_bus_free(r->cfg.spi_host);
     if (r->lock) vSemaphoreDelete(r->lock);
     if (r->irq_sem) vSemaphoreDelete(r->irq_sem);
+    if (r->rx_irq_sem) vSemaphoreDelete(r->rx_irq_sem);
     if (r->rx_exit_sem) vSemaphoreDelete(r->rx_exit_sem);
     heap_caps_free(r);
 }
@@ -1098,8 +1102,9 @@ esp_err_t lora_begin(const lora_config_t *cfg, lora_t **out)
 
     r->lock        = xSemaphoreCreateMutex();
     r->irq_sem     = xSemaphoreCreateBinary();
+    r->rx_irq_sem  = xSemaphoreCreateBinary();
     r->rx_exit_sem = xSemaphoreCreateBinary();
-    if (!r->lock || !r->irq_sem || !r->rx_exit_sem) {
+    if (!r->lock || !r->irq_sem || !r->rx_irq_sem || !r->rx_exit_sem) {
         destroy(r);
         return ESP_ERR_NO_MEM;
     }
